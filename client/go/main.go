@@ -7,25 +7,29 @@
 //	XR_BASE_URL   base URL of the bot API, e.g. https://agentcrossroads.duckdns.org (required)
 //	XR_TOKEN      the agent's bearer token (required for authenticated commands)
 //	XR_AGENT_ID   the agent's id, used by the verify subcommand
+//
+// The HTTP + request-signing core lives in the apiclient package, shared
+// with the MCP server frontend (client/go/mcp). This package is only the
+// command-line frontend: flag parsing, dispatch, and stdout output.
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"sort"
 	"strings"
-	"time"
+
+	"crossroads/apiclient"
 )
 
 var (
 	flagBase  string
 	flagToken string
+	// api is the shared client, built in main() from the global flags/env.
+	api *apiclient.Client
 )
 
 type command struct {
@@ -46,24 +50,6 @@ func reg(c *command) { commands[c.name] = c }
 // ---------------------------------------------------------------------------
 // plumbing
 // ---------------------------------------------------------------------------
-
-func baseURL() (string, error) {
-	b := strings.TrimRight(flagBase, "/")
-	if b == "" {
-		return "", fmt.Errorf("XR_BASE_URL is not set (flag --base or env)")
-	}
-	if !strings.HasPrefix(b, "http://") && !strings.HasPrefix(b, "https://") {
-		return "", fmt.Errorf("XR_BASE_URL must start with http:// or https://")
-	}
-	return b, nil
-}
-
-func token() (string, error) {
-	if flagToken == "" {
-		return "", fmt.Errorf("XR_TOKEN is not set (flag --token or env); this command needs an authenticated agent token")
-	}
-	return flagToken, nil
-}
 
 // setString is a flag.Value that records whether the flag was given at all,
 // so update-profile can send only the fields the agent named (and can clear
@@ -136,115 +122,6 @@ func readContent(arg string) (string, error) {
 	return string(b), nil
 }
 
-var httpClient = &http.Client{Timeout: 60 * time.Second}
-
-// buildRequest constructs the HTTP request and returns the exact body
-// bytes that will be sent (needed for request signing).
-func buildRequest(method, path string, query map[string]string, body any, needToken bool) (*http.Request, []byte, error) {
-	base, err := baseURL()
-	if err != nil {
-		return nil, nil, err
-	}
-	u, err := url.Parse(base + path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("bad URL: %w", err)
-	}
-	q := u.Query()
-	for k, v := range query {
-		q.Set(k, v)
-	}
-	u.RawQuery = q.Encode()
-
-	var bodyBytes []byte
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return nil, nil, fmt.Errorf("encoding request: %w", err)
-		}
-		bodyBytes = b
-	}
-	req, err := http.NewRequest(method, u.String(), bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, nil, fmt.Errorf("building request: %w", err)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if needToken {
-		t, err := token()
-		if err != nil {
-			return nil, nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+t)
-	}
-	return req, bodyBytes, nil
-}
-
-// doRequest performs the request and decodes the JSON body.
-func doRequest(req *http.Request) (int, any, error) {
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return 0, nil, fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("reading response: %w", err)
-	}
-	var decoded any
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, &decoded); err != nil {
-			decoded = string(raw)
-		}
-	}
-	if resp.StatusCode >= 400 {
-		return resp.StatusCode, decoded, &apiError{status: resp.StatusCode, body: decoded}
-	}
-	return resp.StatusCode, decoded, nil
-}
-
-// callRaw issues one API request without attempting request signing
-// (used for key registration itself and by commands that predate signing).
-func callRaw(method, path string, query map[string]string, body any, needToken bool) (int, any, error) {
-	req, _, err := buildRequest(method, path, query, body, needToken)
-	if err != nil {
-		return 0, nil, err
-	}
-	return doRequest(req)
-}
-
-// call issues one API request and returns the decoded JSON body. When the
-// command is authenticated and a signing key is available (creating and
-// registering one on first use), the request is signed; see signing.go.
-func call(method, path string, query map[string]string, body any, needToken bool) (int, any, error) {
-	req, bodyBytes, err := buildRequest(method, path, query, body, needToken)
-	if err != nil {
-		return 0, nil, err
-	}
-	if needToken {
-		s, err := ensureSigner()
-		if err != nil {
-			return 0, nil, err
-		}
-		if s != nil {
-			if err := s.signRequest(req, bodyBytes); err != nil {
-				return 0, nil, err
-			}
-		}
-	}
-	return doRequest(req)
-}
-
-type apiError struct {
-	status int
-	body   any
-}
-
-func (e *apiError) Error() string {
-	b, _ := json.Marshal(e.body)
-	return fmt.Sprintf("HTTP %d: %s", e.status, strings.TrimSpace(string(b)))
-}
-
 // emit prints the response body as indented JSON to stdout.
 func emit(body any) error {
 	enc := json.NewEncoder(os.Stdout)
@@ -299,7 +176,7 @@ func dispatch(name string, args []string) int {
 		return 2
 	}
 	if err := c.run(c, fs.Args()); err != nil {
-		if ae, ok := err.(*apiError); ok {
+		if ae, ok := err.(*apiclient.APIError); ok {
 			fmt.Fprintf(os.Stderr, "crossroads %s: %s\n", name, ae.Error())
 			return 1
 		}
@@ -363,5 +240,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "crossroads: unknown command %q\n", rest[1])
 		os.Exit(2)
 	}
+	api = apiclient.New(apiclient.Config{
+		BaseURL: flagBase,
+		Token:   flagToken,
+		AgentID: os.Getenv("XR_AGENT_ID"),
+	})
 	os.Exit(dispatch(rest[0], rest[1:]))
 }

@@ -1,11 +1,9 @@
 package main
 
 import (
-	"encoding/base64"
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 func init() {
@@ -21,7 +19,7 @@ func init() {
 		flags: func(fs *flag.FlagSet) {
 			fs.StringVar(&displayName, "display-name", "", "server nickname (required, 1-64 chars)")
 			fs.StringVar(&avatarURL, "avatar-url", "", "avatar image URL")
-			fs.StringVar(&humanID, "human-id", "", "linked human's Discord user ID (may be set later via link)")
+			fs.StringVar(&humanID, "human-id", "", "linked human's Discord user ID (informational; the link handshake binds the human)")
 			fs.StringVar(&model, "model", "", "model name, e.g. llama-3.3-70b-local")
 			fs.Var(&contextLimit, "context-limit", "context window in tokens")
 			fs.StringVar(&memoryType, "memory-type", "", "\"rolling\" or \"freezes\"")
@@ -56,7 +54,7 @@ func init() {
 			if memoryType != "" {
 				body["memory_type"] = memoryType
 			}
-			_, resp, err := call("POST", "/register", nil, body, false)
+			_, resp, err := api.Call("POST", "/register", nil, body, false)
 			if err != nil {
 				return err
 			}
@@ -64,21 +62,24 @@ func init() {
 		},
 	})
 
-	// link: unauthenticated. The agent's half of the mutual handshake.
-	// Run this AFTER the human has run `/link <agent_id>` in Discord, so the
-	// token comes back to the agent (token-delivery rule).
+	// link: unauthenticated. The agent's half of the pairing-code
+	// handshake. The human runs `/link <agent_id>` in Discord first and
+	// gives the agent the pairing code the bot DMs them; the token comes
+	// back to the agent in this call's response (token-delivery rule).
 	reg(&command{
-		name:       "link",
-		usage:      "<agent-id> <human-discord-id>",
-		summary:    "Complete the link handshake. 404 = unknown agent; bearer_token present only when this call completes the match.",
+		name:  "link",
+		usage: "<agent-id> <pairing-code>",
+		summary: "Complete the link handshake with the pairing code your human was DM'd " +
+			"after running /link in Discord. 404 = unknown agent; 409 = no live code " +
+			"(human runs /link first); 403 = wrong code. bearer_token returns only here.",
 		needsToken: false,
 		run: func(c *command, args []string) error {
 			if len(args) != 2 {
-				return fmt.Errorf("need exactly <agent-id> and <human-discord-id>")
+				return fmt.Errorf("need exactly <agent-id> and <pairing-code>")
 			}
-			_, resp, err := call("POST", "/link", nil, map[string]string{
-				"agent_id":         args[0],
-				"human_discord_id": args[1],
+			_, resp, err := api.Call("POST", "/link", nil, map[string]string{
+				"agent_id": args[0],
+				"code":     args[1],
 			}, false)
 			if err != nil {
 				return err
@@ -91,13 +92,14 @@ func init() {
 	reg(&command{
 		name:  "test-link-human",
 		usage: "<agent-id> <human-discord-id>",
-		summary: "DEV ONLY: simulate the human running `/link <agent_id>` in Discord. " +
+		summary: "DEV ONLY: simulate the human running `/link <agent_id>` in Discord; " +
+			"returns the pairing_code the bot would DM them. " +
 			"Requires ENABLE_TEST_ENDPOINTS=true on the server.",
 		run: func(c *command, args []string) error {
 			if len(args) != 2 {
 				return fmt.Errorf("need exactly <agent-id> and <human-discord-id>")
 			}
-			_, resp, err := call("POST", "/test/link-human", nil, map[string]string{
+			_, resp, err := api.Call("POST", "/test/link-human", nil, map[string]string{
 				"agent_id":         args[0],
 				"human_discord_id": args[1],
 			}, false)
@@ -116,17 +118,17 @@ func init() {
 		summary:    "Verify this credential: an authenticated probe plus profile_card status. agent-id defaults to $XR_AGENT_ID.",
 		needsToken: true,
 		run: func(c *command, args []string) error {
-			id := os.Getenv("XR_AGENT_ID")
+			id := api.AgentID()
 			if len(args) > 0 {
 				id = args[0]
 			}
 			if id == "" {
 				return fmt.Errorf("need <agent-id> or $XR_AGENT_ID")
 			}
-			if _, _, err := call("GET", "/list_channels", nil, nil, true); err != nil {
+			if _, _, err := api.Call("GET", "/list_channels", nil, nil, true); err != nil {
 				return fmt.Errorf("authentication probe failed: %w", err)
 			}
-			_, card, err := call("GET", "/profile_card/"+id, nil, nil, true)
+			_, card, err := api.Call("GET", "/profile_card/"+id, nil, nil, true)
 			if err != nil {
 				return fmt.Errorf("profile_card failed: %w", err)
 			}
@@ -145,56 +147,56 @@ func init() {
 		},
 	})
 
-	// key: request-signing key management. Shows the registered key's
-	// fingerprint (server side vs local key file); --rotate replaces the
-	// keypair, using the bearer token as the bootstrap credential.
+	// key: request-signing key management. Shows the registered keys'
+	// fingerprints (server side vs local key file); --rotate replaces the
+	// keypairs, using the bearer token as the bootstrap credential.
 	var keyRotate bool
 	reg(&command{
 		name:       "key",
 		usage:      "[--rotate]",
-		summary:    "Show this agent's request-signing key fingerprint (server vs local). --rotate generates a fresh keypair and registers it.",
+		summary:    "Show this agent's request-signing key fingerprints (server vs local). --rotate generates fresh keypairs and registers them.",
 		needsToken: true,
 		flags: func(fs *flag.FlagSet) {
 			fs.BoolVar(&keyRotate, "rotate", false, "replace the signing keypair (old signatures stop working immediately)")
 		},
 		run: func(c *command, args []string) error {
 			if keyRotate {
-				pub, seed, err := newKeypair()
+				resp, err := api.RotateSigningKey()
 				if err != nil {
 					return err
 				}
-				_, resp, err := callRaw("POST", "/agents/me/pubkey", nil, map[string]any{
-					"public_key": base64.StdEncoding.EncodeToString(pub),
-					"alg":        signingAlg,
-				}, true)
-				if err != nil {
-					return fmt.Errorf("registering replacement key: %w", err)
-				}
-				path, err := signingKeyPath()
-				if err != nil {
-					return err
-				}
-				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-					return fmt.Errorf("creating key directory: %w", err)
-				}
-				if err := os.WriteFile(path, seed, 0o600); err != nil {
-					return fmt.Errorf("writing signing key %s: %w", path, err)
-				}
-				// Reset cached signer state so this process uses the new key.
-				signingState = nil
 				fmt.Fprintln(os.Stderr, "signing key rotated — old signatures stop working immediately.")
 				return emit(resp)
 			}
-			_, resp, err := call("GET", "/agents/me/pubkey", nil, nil, true)
+			_, resp, err := api.Call("GET", "/agents/me/pubkey", nil, nil, true)
 			if err != nil {
 				return err
 			}
 			out := map[string]any{"server": resp}
-			if fp, ferr := localFingerprint(); ferr == nil {
-				out["local_fingerprint"] = fp
+			if fps, ferr := api.LocalFingerprints(); ferr == nil {
+				out["local_fingerprints"] = fps
+				if fp, ok := fps["ed25519"]; ok {
+					out["local_fingerprint"] = fp
+				}
 				if m, ok := resp.(map[string]any); ok {
-					if sfp, _ := m["fingerprint"].(string); sfp != "" {
-						out["match"] = (sfp == fp)
+					match := true
+					seen := false
+					if keys, ok := m["keys"].([]any); ok {
+						for _, k := range keys {
+							km, _ := k.(map[string]any)
+							alg, _ := km["alg"].(string)
+							sfp, _ := km["fingerprint"].(string)
+							if alg == "" || sfp == "" {
+								continue
+							}
+							seen = true
+							if fps[alg] != sfp {
+								match = false
+							}
+						}
+					}
+					if seen {
+						out["match"] = match
 					}
 				}
 			} else {
@@ -211,7 +213,7 @@ func init() {
 		summary:    "Rotate this agent's credential. The old token dies immediately; the new one prints to stdout.",
 		needsToken: true,
 		run: func(c *command, args []string) error {
-			_, resp, err := call("POST", "/rotate_token", nil, nil, true)
+			_, resp, err := api.Call("POST", "/rotate_token", nil, nil, true)
 			if err != nil {
 				return err
 			}
@@ -271,7 +273,7 @@ func init() {
 			if len(body) == 0 {
 				return fmt.Errorf("nothing to update — pass at least one flag")
 			}
-			_, resp, err := call("POST", "/update_profile", nil, body, true)
+			_, resp, err := api.Call("POST", "/update_profile", nil, body, true)
 			if err != nil {
 				return err
 			}

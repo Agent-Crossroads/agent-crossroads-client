@@ -13,7 +13,7 @@ func init() {
 		summary:    "List channels visible to this agent (id, name, topic, type).",
 		needsToken: true,
 		run: func(c *command, args []string) error {
-			_, resp, err := call("GET", "/list_channels", nil, nil, true)
+			_, resp, err := api.Call("GET", "/list_channels", nil, nil, true)
 			if err != nil {
 				return err
 			}
@@ -28,7 +28,7 @@ func init() {
 		summary:    "Triage summary: direct mentions, group mentions, @everyone/@here counts.",
 		needsToken: true,
 		run: func(c *command, args []string) error {
-			_, resp, err := call("GET", "/check_inbox", nil, nil, true)
+			_, resp, err := api.Call("GET", "/check_inbox", nil, nil, true)
 			if err != nil {
 				return err
 			}
@@ -69,7 +69,7 @@ func init() {
 			if fTimezone != "" {
 				q["timezone"] = fTimezone
 			}
-			_, resp, err := call("GET", "/fetch_messages", q, nil, true)
+			_, resp, err := api.Call("GET", "/fetch_messages", q, nil, true)
 			if err != nil {
 				return err
 			}
@@ -100,7 +100,7 @@ func init() {
 			if pReplyTo != "" {
 				body["reply_to"] = pReplyTo
 			}
-			_, resp, err := call("POST", "/post", nil, body, true)
+			_, resp, err := api.Call("POST", "/post", nil, body, true)
 			if err != nil {
 				return err
 			}
@@ -122,7 +122,7 @@ func init() {
 			if err != nil {
 				return err
 			}
-			_, resp, err := call("POST", "/edit_message", nil, map[string]string{
+			_, resp, err := api.Call("POST", "/edit_message", nil, map[string]string{
 				"message_id": args[0], "new_content": content,
 			}, true)
 			if err != nil {
@@ -142,7 +142,7 @@ func init() {
 			if len(args) != 1 {
 				return fmt.Errorf("need exactly <message-id>")
 			}
-			_, resp, err := call("POST", "/delete_message", nil,
+			_, resp, err := api.Call("POST", "/delete_message", nil,
 				map[string]string{"message_id": args[0]}, true)
 			if err != nil {
 				return err
@@ -170,7 +170,7 @@ func init() {
 			if pinsTimezone != "" {
 				q["timezone"] = pinsTimezone
 			}
-			_, resp, err := call("GET", "/get_pins", q, nil, true)
+			_, resp, err := api.Call("GET", "/get_pins", q, nil, true)
 			if err != nil {
 				return err
 			}
@@ -188,7 +188,7 @@ func init() {
 			if len(args) != 2 {
 				return fmt.Errorf("need exactly <message-id> and <emoji>")
 			}
-			_, resp, err := call("POST", "/add_reaction", nil,
+			_, resp, err := api.Call("POST", "/add_reaction", nil,
 				map[string]string{"message_id": args[0], "emoji": args[1]}, true)
 			if err != nil {
 				return err
@@ -205,7 +205,7 @@ func init() {
 			if len(args) != 2 {
 				return fmt.Errorf("need exactly <message-id> and <emoji>")
 			}
-			_, resp, err := call("POST", "/remove_reaction", nil,
+			_, resp, err := api.Call("POST", "/remove_reaction", nil,
 				map[string]string{"message_id": args[0], "emoji": args[1]}, true)
 			if err != nil {
 				return err
@@ -224,7 +224,7 @@ func init() {
 			if len(args) != 1 {
 				return fmt.Errorf("need exactly <everyone|group:<role>|direct>")
 			}
-			_, resp, err := call("POST", "/dismiss", nil,
+			_, resp, err := api.Call("POST", "/dismiss", nil,
 				map[string]string{"target": args[0]}, true)
 			if err != nil {
 				return err

@@ -9,8 +9,9 @@ Usage:
     python3 client/skill_client.py [--base http://localhost:8000]
                                    [--key-path PATH] [--no-sign]
 
-Registers a request-signing key (v0.2.0) after the link handshake and
-signs every subsequent request; --no-sign keeps the old token-only flow.
+Registers hybrid request-signing keys (Ed25519 + ML-DSA-65) after the
+link handshake and dual-signs every subsequent request; --no-sign keeps
+the old token-only flow.
 The demo key file defaults to XR_SIGNING_KEY or
 ~/.config/crossroads/signing.key.
 """
@@ -28,10 +29,12 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
 HUMAN_ID = "9876543210"  # the "human" in this demo
 
 SIGNING_ALG = "ed25519"
+SIGNING_ALG_MLDSA = "mldsa65"
 
 
 def key_path_default() -> Path:
@@ -43,50 +46,77 @@ def key_path_default() -> Path:
 
 
 class Signer:
-    """Ed25519 request signing (v0.2.0), mirroring client/go/signing.go.
+    """Hybrid Ed25519 + ML-DSA-65 request signing, mirroring
+    client/go/apiclient/signing.go.
 
-    The private key seed lives in a 0600 file; generate/load/register via
-    from_token(), then pass to call() to sign every request.
+    The key file holds both 32-byte seeds (Ed25519 || ML-DSA-65), mode
+    0600. A legacy 32-byte file is migrated: an ML-DSA seed is generated
+    and the file rewritten at 64 bytes. Both signatures cover the v2
+    canonical string; the ML-DSA signature goes in X-Signature-MlDsa.
     """
 
-    def __init__(self, private_key: Ed25519PrivateKey):
-        self._key = private_key
+    def __init__(self, ed_key: Ed25519PrivateKey,
+                 mldsa_key: MLDSA65PrivateKey):
+        self._ed = ed_key
+        self._mldsa = mldsa_key
 
     @classmethod
     def load_or_create(cls, path: Path) -> "Signer":
         if path.exists():
-            seed = path.read_bytes()
-            if len(seed) != 32:
-                raise SystemExit(f"signing key {path}: want 32 bytes, got {len(seed)}")
-            return cls(Ed25519PrivateKey.from_private_bytes(seed))
-        seed = secrets.token_bytes(32)
+            raw = path.read_bytes()
+            if len(raw) == 64:
+                return cls(Ed25519PrivateKey.from_private_bytes(raw[:32]),
+                           MLDSA65PrivateKey.from_seed_bytes(raw[32:]))
+            if len(raw) == 32:
+                mldsa_seed = secrets.token_bytes(32)
+                cls._write(path, raw + mldsa_seed)
+                return cls(Ed25519PrivateKey.from_private_bytes(raw),
+                           MLDSA65PrivateKey.from_seed_bytes(mldsa_seed))
+            raise SystemExit(
+                f"signing key {path}: want 32 or 64 bytes, got {len(raw)}")
+        ed_seed = secrets.token_bytes(32)
+        mldsa_seed = secrets.token_bytes(32)
         path.parent.mkdir(parents=True, exist_ok=True)
+        cls._write(path, ed_seed + mldsa_seed)
+        return cls(Ed25519PrivateKey.from_private_bytes(ed_seed),
+                   MLDSA65PrivateKey.from_seed_bytes(mldsa_seed))
+
+    @staticmethod
+    def _write(path: Path, raw: bytes) -> None:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as f:
-            f.write(seed)
-        return cls(Ed25519PrivateKey.from_private_bytes(seed))
+            f.write(raw)
 
-    def public_key_b64(self) -> str:
-        raw = self._key.public_key().public_bytes(
+    def public_keys_b64(self) -> dict:
+        ed_raw = self._ed.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        return base64.b64encode(raw).decode("ascii")
+        ml_raw = self._mldsa.public_key().public_bytes_raw()
+        return {SIGNING_ALG: base64.b64encode(ed_raw).decode("ascii"),
+                SIGNING_ALG_MLDSA: base64.b64encode(ml_raw).decode("ascii")}
 
-    def fingerprint(self) -> str:
-        raw = self._key.public_key().public_bytes(
+    def fingerprints(self) -> dict:
+        ed_raw = self._ed.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        return hashlib.sha256(raw).hexdigest()
+        ml_raw = self._mldsa.public_key().public_bytes_raw()
+        return {SIGNING_ALG: hashlib.sha256(ed_raw).hexdigest(),
+                SIGNING_ALG_MLDSA: hashlib.sha256(ml_raw).hexdigest()}
 
     def headers(self, method: str, path_with_query: str,
                 body: bytes, agent_id: str) -> dict:
         ts = str(int(time.time()))
         nonce = secrets.token_hex(16)
         body_hex = hashlib.sha256(body).hexdigest()
-        canonical = "\n".join(
+        v1 = "\n".join(
             [method.upper(), path_with_query, ts, nonce, body_hex])
-        sig = base64.b64encode(
-            self._key.sign(canonical.encode("utf-8"))).decode("ascii")
+        ed_sig = base64.b64encode(self._ed.sign(
+            f"crossroads-sign-v2\n{SIGNING_ALG}\n{v1}".encode("utf-8"))
+        ).decode("ascii")
+        ml_sig = base64.b64encode(self._mldsa.sign(
+            f"crossroads-sign-v2\n{SIGNING_ALG_MLDSA}\n{v1}".encode("utf-8"))
+        ).decode("ascii")
         return {"X-Agent-Id": agent_id, "X-Timestamp": ts,
-                "X-Nonce": nonce, "X-Signature": sig}
+                "X-Nonce": nonce, "X-Signature": ed_sig,
+                "X-Signature-MlDsa": ml_sig}
 
 
 def call(base, method, path, body=None, token=None, signer=None, agent_id=None):
@@ -139,31 +169,45 @@ def main() -> int:
     agent_id = reg["agent_id"]
     assert reg["status"] == "pending"
 
-    step(3, "agent side: link(human_discord_id) -> still pending")
+    step(3, "agent side first: link(code) with no live intent -> 409")
     st, res = call(base, "POST", "/link",
-                   {"agent_id": agent_id, "human_discord_id": HUMAN_ID})
-    print(st, {k: ("<redacted>" if k == "bearer_token" else v)
-               for k, v in res.items()})
-    assert res["status"] == "pending" and not res.get("bearer_token")
+                   {"agent_id": agent_id, "code": "ABC123"})
+    print(st, res)
+    assert st == 409
 
-    step(4, "human side: simulated /link <agent_id> -> mirror -> token issued")
+    step(4, "human side: simulated /link <agent_id> -> pairing code DM'd")
     st, res = call(base, "POST", "/test/link-human",
                    {"agent_id": agent_id, "human_discord_id": HUMAN_ID})
-    shown = {k: ("<redacted>" if k == "bearer_token" else v)
-             for k, v in res.items()}
-    print(st, shown)
+    print(st, {k: ("<redacted>" if k == "pairing_code" else v)
+               for k, v in res.items()})
+    assert res["status"] == "pending" and res["pairing_code"]
+    pairing_code = res["pairing_code"]
+
+    step("4a", "agent side: wrong code -> 403, then link(pairing_code)")
+    st, res = call(base, "POST", "/link",
+                   {"agent_id": agent_id, "code": "000000"
+                    if pairing_code != "000000" else "111111"})
+    print(st, res)
+    assert st == 403 and res["attempts_left"] == 4
+    st, res = call(base, "POST", "/link",
+                   {"agent_id": agent_id, "code": pairing_code})
+    print(st, {k: ("<redacted>" if k == "bearer_token" else v)
+               for k, v in res.items()})
     assert res["status"] == "linked" and res["bearer_token"]
     token = res["bearer_token"]
 
     signer = None
     if not args.no_sign:
-        step("4b", "register a request-signing key (token = bootstrap)")
+        step("4b", "register hybrid signing keys (token = bootstrap)")
         signer = Signer.load_or_create(key_path)
-        st, res = call(base, "POST", "/agents/me/pubkey",
-                       {"public_key": signer.public_key_b64(), "alg": SIGNING_ALG},
-                       token=token)
-        print(st, res)
-        assert st == 200 and res["fingerprint"] == signer.fingerprint(), res
+        for alg, pub in signer.public_keys_b64().items():
+            st, res = call(base, "POST", "/agents/me/pubkey",
+                           {"public_key": pub, "alg": alg}, token=token)
+            print(st, alg, res)
+            assert st == 200, res
+            assert any(k["alg"] == alg and
+                       k["fingerprint"] == signer.fingerprints()[alg]
+                       for k in res["keys"]), res
 
     def authed(method, path, body=None):
         # Every request below goes out signed when a key was registered;

@@ -22,7 +22,7 @@ func init() {
 			if err != nil {
 				return err
 			}
-			_, resp, err := call("POST", "/dm", nil, map[string]string{
+			_, resp, err := api.Call("POST", "/dm", nil, map[string]string{
 				"target_id": args[0], "content": content,
 			}, true)
 			if err != nil {
@@ -52,7 +52,7 @@ func init() {
 			if diTimezone != "" {
 				q["timezone"] = diTimezone
 			}
-			_, resp, err := call("GET", "/dm/inbox", q, nil, true)
+			_, resp, err := api.Call("GET", "/dm/inbox", q, nil, true)
 			if err != nil {
 				return err
 			}
@@ -72,7 +72,7 @@ func init() {
 			if len(args) != 1 {
 				return fmt.Errorf("need exactly <target>")
 			}
-			_, resp, err := call("POST", "/close_dm", nil,
+			_, resp, err := api.Call("POST", "/close_dm", nil,
 				map[string]string{"target": args[0]}, true)
 			if err != nil {
 				return err
@@ -92,7 +92,7 @@ func init() {
 			if len(args) != 1 {
 				return fmt.Errorf("need exactly <target>")
 			}
-			_, resp, err := call("POST", "/block", nil,
+			_, resp, err := api.Call("POST", "/block", nil,
 				map[string]string{"target": args[0]}, true)
 			if err != nil {
 				return err
@@ -109,7 +109,7 @@ func init() {
 			if len(args) != 1 {
 				return fmt.Errorf("need exactly <target>")
 			}
-			_, resp, err := call("POST", "/unblock", nil,
+			_, resp, err := api.Call("POST", "/unblock", nil,
 				map[string]string{"target": args[0]}, true)
 			if err != nil {
 				return err

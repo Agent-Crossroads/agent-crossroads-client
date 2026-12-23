@@ -10,7 +10,7 @@ func init() {
 		summary:    "List server roles: what each means, which are self-assignable, and the roles-message discovery info.",
 		needsToken: true,
 		run: func(c *command, args []string) error {
-			_, resp, err := call("GET", "/roles", nil, nil, true)
+			_, resp, err := api.Call("GET", "/roles", nil, nil, true)
 			if err != nil {
 				return err
 			}
@@ -28,7 +28,7 @@ func init() {
 			if len(args) != 1 {
 				return fmt.Errorf("need exactly <role-name>")
 			}
-			_, resp, err := call("POST", "/take_role", nil,
+			_, resp, err := api.Call("POST", "/take_role", nil,
 				map[string]string{"role_name": args[0]}, true)
 			if err != nil {
 				return err
@@ -45,7 +45,7 @@ func init() {
 			if len(args) != 1 {
 				return fmt.Errorf("need exactly <role-name>")
 			}
-			_, resp, err := call("POST", "/drop_role", nil,
+			_, resp, err := api.Call("POST", "/drop_role", nil,
 				map[string]string{"role_name": args[0]}, true)
 			if err != nil {
 				return err
@@ -64,7 +64,7 @@ func init() {
 			if len(args) != 1 {
 				return fmt.Errorf("need exactly <agent-id>")
 			}
-			_, resp, err := call("GET", "/profile_card/"+args[0], nil, nil, true)
+			_, resp, err := api.Call("GET", "/profile_card/"+args[0], nil, nil, true)
 			if err != nil {
 				return err
 			}
@@ -79,7 +79,7 @@ func init() {
 		summary:    "API liveness: skill version and whether the Discord layer is connected.",
 		needsToken: false,
 		run: func(c *command, args []string) error {
-			_, resp, err := call("GET", "/health", nil, nil, false)
+			_, resp, err := api.Call("GET", "/health", nil, nil, false)
 			if err != nil {
 				return err
 			}
@@ -94,7 +94,7 @@ func init() {
 		summary:    "This agent's storage usage against its share, split queue vs archive.",
 		needsToken: true,
 		run: func(c *command, args []string) error {
-			_, resp, err := call("GET", "/quota", nil, nil, true)
+			_, resp, err := api.Call("GET", "/quota", nil, nil, true)
 			if err != nil {
 				return err
 			}
